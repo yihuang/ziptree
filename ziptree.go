@@ -82,6 +82,25 @@ func NewZipTreeGOptions[T any](less func(a, b T) bool, opts ZipOptions) *ZipTree
 	return tr
 }
 
+func (tr *ZipTreeG[T]) lock(write bool) bool {
+	if tr.locks {
+		if write {
+			tr.mu.Lock()
+		} else {
+			tr.mu.RLock()
+		}
+	}
+	return tr.locks
+}
+
+func (tr *ZipTreeG[T]) unlock(write bool) {
+	if write {
+		tr.mu.Unlock()
+	} else {
+		tr.mu.RUnlock()
+	}
+}
+
 // Freeze marks the tree as read-only.
 func (tr *ZipTreeG[T]) Freeze() {
 	tr.readOnly = true
@@ -183,19 +202,13 @@ func (tr *ZipTreeG[T]) isoLoad(cn **zipNode[T], mut bool) *zipNode[T] {
 	if mut && (*cn).isoid != tr.isoid {
 		*cn = tr.copy(*cn)
 	}
-	// For zip trees, we always need to copy if IDs differ because
-	// we might need to modify child pointers
-	if (*cn).isoid != tr.isoid {
-		*cn = tr.copy(*cn)
-	}
 	return *cn
 }
 
 // Copy creates a shallow copy of the tree with a new isolation ID.
 func (tr *ZipTreeG[T]) Copy() *ZipTreeG[T] {
-	if tr.locks {
-		tr.mu.RLock()
-		defer tr.mu.RUnlock()
+	if tr.lock(!tr.readOnly) {
+		defer tr.unlock(!tr.readOnly)
 	}
 
 	if !tr.readOnly {
@@ -208,8 +221,6 @@ func (tr *ZipTreeG[T]) Copy() *ZipTreeG[T] {
 	if tr2.locks {
 		tr2.mu = new(sync.RWMutex)
 	}
-	// Create a new RNG with same seed for deterministic behavior
-	tr2.rng = rand.New(rand.NewSource(tr.rng.Int63()))
 	return &tr2
 }
 
@@ -220,34 +231,24 @@ func (tr *ZipTreeG[T]) IsoCopy() *ZipTreeG[T] {
 
 // Len returns the number of items in the tree.
 func (tr *ZipTreeG[T]) Len() int {
-	if tr.locks {
-		tr.mu.RLock()
-		defer tr.mu.RUnlock()
+	if tr.lock(false) {
+		defer tr.unlock(false)
 	}
 	return tr.count
 }
 
 // Set or replace a value for a key
 func (tr *ZipTreeG[T]) Set(item T) (T, bool) {
-	return tr.SetHint(item, nil)
-}
-
-// SetHint sets or replaces a value for a key with a path hint
-func (tr *ZipTreeG[T]) SetHint(item T, hint *ZipPathHint) (prev T, replaced bool) {
 	if tr.readOnly {
 		panic("read-only tree")
 	}
-	if tr.locks {
-		tr.mu.Lock()
-		prev, replaced = tr.setHint(item, hint)
-		tr.mu.Unlock()
-	} else {
-		prev, replaced = tr.setHint(item, hint)
+	if tr.lock(true) {
+		defer tr.unlock(true)
 	}
-	return prev, replaced
+	return tr.set(item)
 }
 
-func (tr *ZipTreeG[T]) setHint(item T, hint *ZipPathHint) (prev T, replaced bool) {
+func (tr *ZipTreeG[T]) set(item T) (prev T, replaced bool) {
 	if tr.root == nil {
 		// Empty tree
 		tr.root = tr.newNode(item)
@@ -302,32 +303,21 @@ func (tr *ZipTreeG[T]) insert(x *zipNode[T], newNode *zipNode[T]) *zipNode[T] {
 
 // Get returns the value for a key
 func (tr *ZipTreeG[T]) Get(key T) (T, bool) {
-	return tr.GetHint(key, nil)
+	if tr.lock(false) {
+		defer tr.unlock(false)
+	}
+	return tr.get(key)
 }
 
 // GetMut returns the value for a key (mutating variant)
 func (tr *ZipTreeG[T]) GetMut(key T) (T, bool) {
-	return tr.GetHintMut(key, nil)
-}
-
-// GetHint returns the value for a key with a path hint
-func (tr *ZipTreeG[T]) GetHint(key T, hint *ZipPathHint) (value T, ok bool) {
-	if tr.locks {
-		tr.mu.RLock()
-		value, ok = tr.getHint(key, hint)
-		tr.mu.RUnlock()
-	} else {
-		value, ok = tr.getHint(key, hint)
+	if tr.lock(true) {
+		defer tr.unlock(true)
 	}
-	return value, ok
+	return tr.get(key)
 }
 
-// GetHintMut returns the value for a key with a path hint (mutating variant)
-func (tr *ZipTreeG[T]) GetHintMut(key T, hint *ZipPathHint) (value T, ok bool) {
-	return tr.GetHint(key, hint)
-}
-
-func (tr *ZipTreeG[T]) getHint(key T, hint *ZipPathHint) (value T, ok bool) {
+func (tr *ZipTreeG[T]) get(key T) (value T, ok bool) {
 	if tr.root == nil {
 		return tr.empty, false
 	}
@@ -339,25 +329,16 @@ func (tr *ZipTreeG[T]) getHint(key T, hint *ZipPathHint) (value T, ok bool) {
 
 // Delete removes a key from the tree
 func (tr *ZipTreeG[T]) Delete(key T) (T, bool) {
-	return tr.DeleteHint(key, nil)
-}
-
-// DeleteHint removes a key from the tree with a path hint
-func (tr *ZipTreeG[T]) DeleteHint(key T, hint *ZipPathHint) (prev T, deleted bool) {
 	if tr.readOnly {
 		panic("read-only tree")
 	}
-	if tr.locks {
-		tr.mu.Lock()
-		prev, deleted = tr.deleteHint(key, hint)
-		tr.mu.Unlock()
-	} else {
-		prev, deleted = tr.deleteHint(key, hint)
+	if tr.lock(true) {
+		defer tr.unlock(true)
 	}
-	return prev, deleted
+	return tr.deleteH(key)
 }
 
-func (tr *ZipTreeG[T]) deleteHint(key T, hint *ZipPathHint) (prev T, deleted bool) {
+func (tr *ZipTreeG[T]) deleteH(key T) (prev T, deleted bool) {
 	if tr.root == nil {
 		return tr.empty, false
 	}
@@ -413,9 +394,8 @@ func (tr *ZipTreeG[T]) searchNode(x *zipNode[T], key T) *zipNode[T] {
 
 // Min returns the minimum item in the tree
 func (tr *ZipTreeG[T]) Min() (T, bool) {
-	if tr.locks {
-		tr.mu.RLock()
-		defer tr.mu.RUnlock()
+	if tr.lock(false) {
+		defer tr.unlock(false)
 	}
 	return tr.minNode()
 }
@@ -438,9 +418,8 @@ func (tr *ZipTreeG[T]) minNode() (T, bool) {
 
 // Max returns the maximum item in the tree
 func (tr *ZipTreeG[T]) Max() (T, bool) {
-	if tr.locks {
-		tr.mu.RLock()
-		defer tr.mu.RUnlock()
+	if tr.lock(false) {
+		defer tr.unlock(false)
 	}
 	return tr.maxNode()
 }
@@ -466,9 +445,8 @@ func (tr *ZipTreeG[T]) PopMin() (T, bool) {
 	if tr.readOnly {
 		panic("read-only tree")
 	}
-	if tr.locks {
-		tr.mu.Lock()
-		defer tr.mu.Unlock()
+	if tr.lock(true) {
+		defer tr.unlock(true)
 	}
 	return tr.popMin()
 }
@@ -493,9 +471,8 @@ func (tr *ZipTreeG[T]) PopMax() (T, bool) {
 	if tr.readOnly {
 		panic("read-only tree")
 	}
-	if tr.locks {
-		tr.mu.Lock()
-		defer tr.mu.Unlock()
+	if tr.lock(true) {
+		defer tr.unlock(true)
 	}
 	return tr.popMax()
 }
@@ -520,9 +497,8 @@ func (tr *ZipTreeG[T]) Clear() {
 	if tr.readOnly {
 		panic("read-only tree")
 	}
-	if tr.locks {
-		tr.mu.Lock()
-		defer tr.mu.Unlock()
+	if tr.lock(true) {
+		defer tr.unlock(true)
 	}
 	tr.root = nil
 	tr.count = 0
@@ -532,13 +508,10 @@ func (tr *ZipTreeG[T]) Clear() {
 
 // Scan iterates over all items in the tree in order
 func (tr *ZipTreeG[T]) Scan(iter func(item T) bool) {
-	if tr.locks {
-		tr.mu.RLock()
-		tr.scan(iter)
-		tr.mu.RUnlock()
-	} else {
-		tr.scan(iter)
+	if tr.lock(false) {
+		defer tr.unlock(false)
 	}
+	tr.scan(iter)
 }
 
 func (tr *ZipTreeG[T]) scan(iter func(item T) bool) {
@@ -561,13 +534,10 @@ func (tr *ZipTreeG[T]) inorder(x *zipNode[T], iter func(item T) bool) bool {
 
 // Ascend iterates over items >= pivot in order
 func (tr *ZipTreeG[T]) Ascend(pivot T, iter func(item T) bool) {
-	if tr.locks {
-		tr.mu.RLock()
-		tr.ascend(pivot, iter)
-		tr.mu.RUnlock()
-	} else {
-		tr.ascend(pivot, iter)
+	if tr.lock(false) {
+		defer tr.unlock(false)
 	}
+	tr.ascend(pivot, iter)
 }
 
 func (tr *ZipTreeG[T]) ascend(pivot T, iter func(item T) bool) {
@@ -599,13 +569,10 @@ func (tr *ZipTreeG[T]) ascendNode(x *zipNode[T], pivot T, iter func(item T) bool
 
 // Descend iterates over items <= pivot in reverse order
 func (tr *ZipTreeG[T]) Descend(pivot T, iter func(item T) bool) {
-	if tr.locks {
-		tr.mu.RLock()
-		tr.descend(pivot, iter)
-		tr.mu.RUnlock()
-	} else {
-		tr.descend(pivot, iter)
+	if tr.lock(false) {
+		defer tr.unlock(false)
 	}
+	tr.descend(pivot, iter)
 }
 
 func (tr *ZipTreeG[T]) descend(pivot T, iter func(item T) bool) {
