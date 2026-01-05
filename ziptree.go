@@ -197,15 +197,20 @@ func (tr *ZipTreeG[T]) Copy() *ZipTreeG[T] {
 		tr.mu.RLock()
 		defer tr.mu.RUnlock()
 	}
-	tr2 := new(ZipTreeG[T])
-	*tr2 = *tr
+
+	if !tr.readOnly {
+		tr.isoid = newIsoID()
+	}
+
+	var tr2 ZipTreeG[T]
+	tr2 = *tr
 	tr2.isoid = newIsoID()
 	if tr2.locks {
 		tr2.mu = new(sync.RWMutex)
 	}
 	// Create a new RNG with same seed for deterministic behavior
 	tr2.rng = rand.New(rand.NewSource(tr.rng.Int63()))
-	return tr2
+	return &tr2
 }
 
 // IsoCopy is an alias for Copy.
